@@ -47,8 +47,10 @@ en `config.php` y `VITE_API_BASE` al compilar.
   desde "Usuarios y permisos". Nadie puede conceder permisos que no tiene, y solo un superadmin
   gestiona a otros superadmins (confirmando con su propia contraseña).
 - Sesión por cookie HttpOnly/Secure + token CSRF; cambiar una contraseña cierra las demás sesiones.
-  Límite de intentos: 5 fallos por IP+usuario y 30 por IP en 15 min (si hay proxy delante, definir
-  `TRUSTED_PROXIES` en `config.php`). Contraseñas ≥ 10 caracteres.
+  Límite de intentos: 5 fallos por IP+usuario y 30 por IP en 15 min. Contraseñas ≥ 10 caracteres.
+- Detrás de un balanceador (producción: AWS ALB, nodos en 10.1.x.x) hay que definir en `config.php`
+  `define('TRUSTED_PROXIES', ['10.1.0.0/16']);` (IPs o CIDR). La IP real se toma de
+  `X-Forwarded-For` de derecha a izquierda, ignorando lo que añada el propio cliente.
 
 ## Revisión de graduados
 Un alumno recibido por Zoho o CSV solo aparece en la web cuando Moodle lo confirma (ID + nombre) y

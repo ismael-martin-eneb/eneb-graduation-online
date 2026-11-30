@@ -178,18 +178,66 @@ function hashPassword(string $password): string
     return password_hash($password, PASSWORD_BCRYPT, ADMIN_HASH_OPTIONS);
 }
 
+/** ¿$ip está dentro de $range? $range: IP exacta o CIDR (IPv4/IPv6), p. ej. '10.1.0.0/16'. */
+function ipInRange(string $ip, string $range): bool
+{
+    [$net, $bits] = array_pad(explode('/', $range, 2), 2, null);
+    $ipBin  = @inet_pton($ip);
+    $netBin = @inet_pton((string) $net);
+    if ($ipBin === false || $netBin === false || strlen($ipBin) !== strlen($netBin)) {
+        return false;
+    }
+    $maxBits = strlen($ipBin) * 8;
+    $bits    = $bits === null ? $maxBits : (int) $bits;
+    if ($bits < 0 || $bits > $maxBits) {
+        return false;
+    }
+    $bytes = intdiv($bits, 8);
+    $rest  = $bits % 8;
+    if (substr($ipBin, 0, $bytes) !== substr($netBin, 0, $bytes)) {
+        return false;
+    }
+    if ($rest === 0) {
+        return true;
+    }
+    $mask = (0xFF << (8 - $rest)) & 0xFF;
+    return (ord($ipBin[$bytes]) & $mask) === (ord($netBin[$bytes]) & $mask);
+}
+
+/** ¿La IP es de un proxy/balanceador de confianza (TRUSTED_PROXIES en config.php)? */
+function isTrustedProxy(string $ip): bool
+{
+    foreach (defined('TRUSTED_PROXIES') ? (array) TRUSTED_PROXIES : [] as $range) {
+        if (ipInRange($ip, (string) $range)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /**
- * IP del cliente. Si la petición llega desde un proxy de confianza
- * (TRUSTED_PROXIES en config.php), se usa el primer X-Forwarded-For.
+ * IP real del cliente.
+ *
+ * Detrás de un balanceador (p. ej. AWS ALB), REMOTE_ADDR es la IP del balanceador
+ * y la del visitante llega en X-Forwarded-For. El ALB AÑADE la IP que ve al final
+ * de la cabecera, detrás de lo que el cliente haya enviado, así que las primeras
+ * entradas las controla el atacante. Se recorre la cadena de derecha a izquierda
+ * y se devuelve la primera IP que no sea un proxy de confianza.
+ * Sin TRUSTED_PROXIES (o si REMOTE_ADDR no es de confianza) se usa REMOTE_ADDR.
  */
 function clientIp(): string
 {
-    $ip = $_SERVER['REMOTE_ADDR'] ?? 'unknown';
-    $trusted = defined('TRUSTED_PROXIES') ? (array) TRUSTED_PROXIES : [];
-    if ($trusted && in_array($ip, $trusted, true) && !empty($_SERVER['HTTP_X_FORWARDED_FOR'])) {
-        $first = trim(explode(',', (string) $_SERVER['HTTP_X_FORWARDED_FOR'])[0]);
-        if (filter_var($first, FILTER_VALIDATE_IP)) {
-            $ip = $first;
+    $ip = (string) ($_SERVER['REMOTE_ADDR'] ?? 'unknown');
+    if (isTrustedProxy($ip) && !empty($_SERVER['HTTP_X_FORWARDED_FOR'])) {
+        $hops = array_reverse(array_map('trim', explode(',', (string) $_SERVER['HTTP_X_FORWARDED_FOR'])));
+        foreach ($hops as $hop) {
+            if (!filter_var($hop, FILTER_VALIDATE_IP)) {
+                break; // entrada malformada: no se confía en nada a su izquierda
+            }
+            $ip = $hop;
+            if (!isTrustedProxy($hop)) {
+                break;
+            }
         }
     }
     return substr($ip, 0, 45);
