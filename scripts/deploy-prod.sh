@@ -158,7 +158,7 @@ cmd_backup() {
     mkdir -p "$dir"; chmod 700 "$dir"
 
     step "Volcado de la BD $DB_NAME"
-    mysqldump --defaults-extra-file="$TMP/my.cnf" --single-transaction --quick \
+    mysqldump --defaults-extra-file="$TMP/my.cnf" --single-transaction --quick --set-gtid-purged=OFF --no-tablespaces \
         --routines --triggers --events --hex-blob "$DB_NAME" > "$dir/db.sql"
     tail -n 1 "$dir/db.sql" | grep -q 'Dump completed' || die "El volcado no terminó correctamente"
     gzip -9 "$dir/db.sql"
