@@ -1,5 +1,5 @@
 ﻿-- Esquema de usuarios y permisos del panel admin.
--- api/auth.php lo crea automaticamente (ensureAuthSchema); este fichero es solo referencia
+-- php api/migrate.php lo crea (ensureAuthSchema); este fichero es solo referencia
 -- para quien prefiera aplicarlo a mano. Los roles por defecto se insertan desde PHP.
 CREATE TABLE IF NOT EXISTS admin_roles (
   id INT AUTO_INCREMENT PRIMARY KEY,
@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS admin_users (
   active TINYINT(1) NOT NULL DEFAULT 1,
   created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
   last_login DATETIME NULL,
+  password_changed_ts INT UNSIGNED NULL, -- cierra sesiones abiertas al cambiar la contraseña
   FOREIGN KEY (role_id) REFERENCES admin_roles(id)
 ) CHARACTER SET utf8mb4;
 

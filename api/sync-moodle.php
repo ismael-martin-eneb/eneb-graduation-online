@@ -1,13 +1,15 @@
 <?php
 /**
- * Sincroniza con Moodle los alumnos de zoho_leads que aún no tienen programa
- * (sin filas en eneb_graduates) para poblar eneb_programs / eneb_graduates.
+ * Vuelve a comprobar con Moodle los alumnos de zoho_leads que aún no tienen
+ * graduación confirmada (sin filas en eneb_graduates) y no están descartados.
+ * Los que se confirman pasan a la web; el resto queda en "Pendientes de
+ * revisión" del panel con el motivo actualizado.
  *
  * SOLO línea de comandos:
  *   php api/sync-moodle.php          → procesa todos los pendientes
  *   php api/sync-moodle.php 50       → procesa como máximo 50
  *
- * Es idempotente: se puede relanzar; los alumnos ya sincronizados se omiten.
+ * Es idempotente y solo inserta: se puede relanzar.
  */
 declare(strict_types=1);
 
@@ -27,26 +29,25 @@ $pdo = new PDO(DB_DSN, DB_USER, DB_PASSWORD, [
 ]);
 
 $pending = $pdo->query(
-    'SELECT zl.id, zl.id_alumno, zl.campus, zl.timecreated
+    'SELECT zl.id, zl.nombre, zl.id_alumno, zl.campus, zl.timecreated
      FROM ' . DB_TABLE_ZOHO_LEADS . ' zl
-     LEFT JOIN ' . DB_TABLE_GRADUADOS . ' eg ON eg.id_alumno = zl.id
-     WHERE eg.id IS NULL AND zl.campus IS NOT NULL AND zl.campus <> \'\'
+     WHERE zl.revision_descartado = 0
+       AND NOT EXISTS (SELECT 1 FROM ' . DB_TABLE_GRADUADOS . ' eg WHERE eg.id_alumno = zl.id)
      ORDER BY zl.id'
 )->fetchAll();
 
-$ok = $missing = 0;
+$total  = min(count($pending), $limit);
+$counts = [];
 foreach ($pending as $i => $lead) {
     if ($i >= $limit) {
         break;
     }
-    $res = getMoodleEmbajador_cli((string) $lead['id_alumno'], (string) $lead['campus']);
-    $n = saveMoodleGraduate($pdo, (int) $lead['id'], $res, (int) $lead['timecreated'] ?: time());
-    if ($n > 0) {
-        $ok++;
-    } else {
-        $missing++;
-    }
-    echo sprintf("[%d/%d] id_alumno=%s → %d programa(s)\n", $i + 1, count($pending), $lead['id_alumno'], $n);
+    $res = verifyLeadInMoodle($pdo, $lead);
+    $counts[$res['status']] = ($counts[$res['status']] ?? 0) + 1;
+    echo sprintf("[%d/%d] id_alumno=%s → %s\n", $i + 1, $total, $lead['id_alumno'], $res['status']);
 }
 
-echo "Hecho. Con programa: $ok · sin datos en Moodle: $missing\n";
+echo "Hecho.\n";
+foreach ($counts as $status => $n) {
+    echo "  $status: $n\n";
+}

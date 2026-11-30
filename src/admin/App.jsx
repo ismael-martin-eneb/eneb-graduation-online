@@ -5,6 +5,7 @@ import LoginScreen from "./components/LoginScreen.jsx";
 import ChangePasswordModal from "./components/ChangePasswordModal.jsx";
 import { Spinner, useDebounced } from "./components/ui.jsx";
 import OnlineTab from "./pages/OnlineTab.jsx";
+import RevisionTab from "./pages/RevisionTab.jsx";
 import PresencialTab from "./pages/PresencialTab.jsx";
 import UsersPage from "./pages/UsersPage.jsx";
 
@@ -14,6 +15,7 @@ import UsersPage from "./pages/UsersPage.jsx";
  */
 const TABS = [
   { id: "online", label: "Online", perm: "graduates.view", search: true, Page: OnlineTab },
+  { id: "revision", label: "Pendientes de revisión", perm: "graduates.review", search: true, Page: RevisionTab },
   { id: "presencial", label: "Presencial", perm: "presenciales.view", search: true, Page: PresencialTab },
   { id: "users", label: "Usuarios y permisos", perm: ["users.manage", "roles.manage"], search: false, Page: UsersPage },
 ];

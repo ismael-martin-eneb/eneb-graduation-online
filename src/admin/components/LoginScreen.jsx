@@ -3,7 +3,7 @@ import { useState } from "react";
 import { useAuth } from "../auth/AuthContext.jsx";
 
 export default function LoginScreen() {
-  const { login, setup, needsSetup } = useAuth();
+  const { login, setup, needsSetup, webSetup } = useAuth();
   const [form, setForm] = useState({ username: "", email: "", password: "", setup_key: "" });
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -21,6 +21,22 @@ export default function LoginScreen() {
     } finally {
       setBusy(false);
     }
+  }
+
+  // Sin usuarios y sin ADMIN_SETUP_KEY: el superadmin se crea desde la consola del servidor
+  if (needsSetup && !webSetup) {
+    return (
+      <div className="auth-screen">
+        <div className="login-card">
+          <div className="logo">ENEB</div>
+          <div className="subtitle">Panel pendiente de configurar</div>
+          <p style={{ fontSize: 14, lineHeight: 1.5 }}>
+            Todavía no existe ningún usuario administrador. Créalo desde el servidor con:
+          </p>
+          <pre style={{ whiteSpace: "pre-wrap", fontSize: 13 }}>php api/create-admin.php</pre>
+        </div>
+      </div>
+    );
   }
 
   return (

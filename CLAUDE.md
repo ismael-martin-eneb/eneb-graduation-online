@@ -15,7 +15,11 @@ Detalle funcional en `README.md`, `GUIA-USO.md` y `GUIA-GRADUADOS-ONLINE-CSV.md`
 - `api/auth-lib.php` sesión, CSRF, `ADMIN_PERMISSIONS`, `requirePermission()` · `api/lib.php` utilidades
 - Integraciones: Moodle WS (`sync-moodle.php`, 3 campus), Zoho CRM webhooks (`webhook-zoho.php`,
   `webhook-foto.php`), Zoho WorkDrive, S3, Google Service Account
-- `api/migrations/auth.sql` esquema de auth (se crea solo) · `.db/` volcado local (no versionado)
+- Esquema: `php api/migrate.php` (idempotente, solo cambios aditivos; SQL de referencia en `api/migrations/`).
+  Superadmin: `php api/create-admin.php` · `.db/` volcado local (no versionado)
+- Alumnos sin confirmar en Moodle no se publican: van a "Pendientes de revisión" (`api/revision.php`,
+  `verifyLeadInMoodle()` en `lib.php`)
+- Despliegue a producción: `scripts/deploy-prod.sh` (check → backup → deploy → verify)
 
 ## Convenciones
 - Endpoints PHP: `declare(strict_types=1)`, `apiBootstrap([...métodos])`, `getDb()`, y

@@ -81,7 +81,8 @@ function get_resource_id_from_url($url): ?string
  */
 function sanitizeDate($value): int
 {
-    $timestamp = strtotime($value);
+    // Valores no escalares (p. ej. un array en el payload) se tratan como fecha vacía
+    $timestamp = is_scalar($value) ? strtotime((string) $value) : false;
     return $timestamp !== false ? $timestamp : 0;
 }
 
@@ -709,10 +710,8 @@ function processImageWithGoogleAI(string $imageData, string $mimeType): array
  */
 function _vertexPredict(string $url, string $jsonBody, string $token): array
 {
-    // Debug: log la estructura de la petición (sin los datos base64)
-    $debugBody = preg_replace('/"bytesBase64Encoded":"[A-Za-z0-9+\/=]{20,}"/', '"bytesBase64Encoded":"[BASE64]"', $jsonBody);
-    file_put_contents('/tmp/vertex_last_request.json', $debugBody);
-    error_log('[google-ai] Request → ' . $debugBody);
+    // Sin volcar el cuerpo: contiene la foto del alumno en base64 (dato personal)
+    error_log('[google-ai] Request → ' . $url . ' (' . strlen($jsonBody) . ' bytes)');
 
     $ch = curl_init();
     curl_setopt($ch, CURLOPT_URL,            $url);
@@ -1042,4 +1041,126 @@ function saveMoodleGraduate(PDO $pdo, int $leadId, array $moodleResult, int $fal
         $count++;
     }
     return $count;
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Revisión de graduados: un alumno de zoho_leads solo se publica en la web
+// cuando tiene graduación en eneb_graduates (confirmada contra Moodle). Si no
+// se puede confirmar, se anota el motivo en zoho_leads.revision_* y aparece en
+// la pestaña "Pendientes de revisión" del panel.
+// ═════════════════════════════════════════════════════════════════════════════
+
+/** Motivos de revisión (clave en BD => texto para el panel). */
+const REVISION_MOTIVOS = [
+    'no_encontrado'      => 'No encontrado en Moodle',
+    'nombre_no_coincide' => 'El nombre no coincide con Moodle',
+    'sin_programas'      => 'Sin programas finalizados en Moodle',
+    'campus_invalido'    => 'Campus no reconocido',
+    'error_bd'           => 'Error al guardar la graduación',
+];
+
+/** URLs de los campus Moodle configurados. */
+function moodleCampusUrls(): array
+{
+    return [MOODLE_BASE_URL_1, MOODLE_BASE_URL_2, MOODLE_BASE_URL_3];
+}
+
+/**
+ * Anota (o limpia, con $motivo = null) el motivo de revisión de un lead.
+ * Nunca lanza: si las columnas aún no existen (migración pendiente) solo lo registra en el log.
+ */
+function setLeadRevision(PDO $pdo, int $leadId, ?string $motivo, array $detalle = []): void
+{
+    try {
+        $pdo->prepare('UPDATE ' . DB_TABLE_ZOHO_LEADS . '
+            SET revision_motivo = :m, revision_detalle = :d, revision_at = NOW() WHERE id = :id')
+            ->execute([
+                ':m'  => $motivo,
+                ':d'  => $detalle ? json_encode($detalle, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) : null,
+                ':id' => $leadId,
+            ]);
+    } catch (\PDOException $e) {
+        error_log('[revision] No se pudo anotar la revisión del lead ' . $leadId . ': ' . $e->getMessage());
+    }
+}
+
+/**
+ * Comprueba un lead contra Moodle y, si todo cuadra, guarda su graduación.
+ *
+ * @param array $lead    Fila con id, nombre, id_alumno y campus (puede ser '' o null)
+ * @param bool  $force   true = aceptar aunque el nombre no coincida (decisión de un admin)
+ * @param array|null $moodleResult  Resultado ya obtenido de Moodle (evita repetir la consulta)
+ * @param string $actor  Usuario del panel que fuerza la confirmación (queda en revision_detalle)
+ * @return array ['status' => 'confirmado'|<motivo>, 'programas' => int, 'detalle' => array]
+ */
+function verifyLeadInMoodle(PDO $pdo, array $lead, bool $force = false, ?array $moodleResult = null, string $actor = ''): array
+{
+    $leadId   = (int) $lead['id'];
+    $idAlumno = (string) $lead['id_alumno'];
+    $nombre   = (string) $lead['nombre'];
+    $campus   = trim((string) ($lead['campus'] ?? ''));
+    $minScore = $force ? 0.0 : 80.0;
+
+    if ($moodleResult === null) {
+        if ($campus !== '') {
+            if (!in_array($campus, moodleCampusUrls(), true)) {
+                $detalle = ['campus' => $campus];
+                setLeadRevision($pdo, $leadId, 'campus_invalido', $detalle);
+                return ['status' => 'campus_invalido', 'programas' => 0, 'detalle' => $detalle];
+            }
+            $moodleResult = getMoodleEmbajador_cli($idAlumno, $campus);
+            // El campus lo indica un admin (CSV/panel), pero el nombre también debe cuadrar
+            if ($moodleResult['found']) {
+                $d = $moodleResult['data'];
+                $moodleName = trim(($d['firstname'] ?? '') . ' ' . ($d['lastname'] ?? ''));
+                $score = nameMatchPercent($nombre, $moodleName);
+                if ($score < $minScore) {
+                    $moodleResult = [
+                        'found' => false, 'reason' => 'name_mismatch', 'moodle_name' => $moodleName,
+                        'score' => $score, 'min_score' => $minScore, 'site' => $campus,
+                    ];
+                }
+            }
+        } else {
+            $moodleResult = getMoodleEmbajador($idAlumno, $nombre, $minScore);
+        }
+    }
+
+    if (empty($moodleResult['found'])) {
+        if (($moodleResult['reason'] ?? '') === 'name_mismatch') {
+            $detalle = [
+                'moodle_name' => $moodleResult['moodle_name'] ?? '',
+                'score'       => $moodleResult['score'] ?? null,
+                'campus'      => $moodleResult['site'] ?? $campus,
+            ];
+            setLeadRevision($pdo, $leadId, 'nombre_no_coincide', $detalle);
+            return ['status' => 'nombre_no_coincide', 'programas' => 0, 'detalle' => $detalle];
+        }
+        // Solo los campus consultados (sin mensajes internos de Moodle)
+        $detalle = ['campus_consultados' => array_keys($moodleResult['errors'] ?? [])];
+        setLeadRevision($pdo, $leadId, 'no_encontrado', $detalle);
+        return ['status' => 'no_encontrado', 'programas' => 0, 'detalle' => $detalle];
+    }
+
+    try {
+        $n = saveMoodleGraduate($pdo, $leadId, $moodleResult, (int) ($lead['timecreated'] ?? 0) ?: time());
+    } catch (\PDOException $e) {
+        error_log('[revision] Error guardando graduación del lead ' . $leadId . ': ' . $e->getMessage());
+        setLeadRevision($pdo, $leadId, 'error_bd');
+        return ['status' => 'error_bd', 'programas' => 0, 'detalle' => []];
+    }
+    // El campus se guarda aunque Moodle no dé país (saveMoodleGraduate solo lo hace con país)
+    $pdo->prepare('UPDATE ' . DB_TABLE_ZOHO_LEADS . ' SET campus = :c WHERE id = :id AND (campus IS NULL OR campus = \'\')')
+        ->execute([':c' => (string) $moodleResult['site'], ':id' => $leadId]);
+
+    if ($n === 0) {
+        $detalle = ['campus' => (string) $moodleResult['site']];
+        setLeadRevision($pdo, $leadId, 'sin_programas', $detalle);
+        return ['status' => 'sin_programas', 'programas' => 0, 'detalle' => $detalle];
+    }
+    // Confirmado. Si fue forzado por un admin, se conserva el rastro (motivo NULL + detalle)
+    setLeadRevision($pdo, $leadId, null, $force ? [
+        'forzado_por' => $actor, 'forzado_at' => date('c'), 'campus' => (string) $moodleResult['site'],
+    ] : []);
+    return ['status' => 'confirmado', 'programas' => $n, 'detalle' => []];
 }

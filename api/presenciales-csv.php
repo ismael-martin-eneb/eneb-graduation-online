@@ -188,7 +188,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
             } catch (\Exception $e) {
                 error_log('[presenciales-csv] Error procesando fila ' . ($idx + 1) . ': ' . $e->getMessage());
-                $errors[] = "Fila " . ($idx + 1) . ": " . $e->getMessage();
+                $errors[] = "Fila " . ($idx + 1) . ": no se pudo guardar (ver registro del servidor)";
             }
         }
 

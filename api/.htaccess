@@ -24,7 +24,12 @@
 # No listar el directorio
 Options -Indexes
 
-# Scripts de depuración y librerías internas: no accesibles por HTTP
-<FilesMatch "^(_test_.*\.php|lib\.php|auth-lib\.php|google-service-account\.json)$">
+# Librerías internas, scripts de consola y secretos: no accesibles por HTTP
+<FilesMatch "^(_test_.*|lib\.php|auth-lib\.php|migrate\.php|create-admin\.php|sync-moodle\.php|zoho-get-tokens\.php|zoho_get_graduates\.php|google-service-account\.json)$">
+    Require all denied
+</FilesMatch>
+
+# En api/ solo se sirven endpoints PHP: nada de .json, .sql, imágenes de prueba, logs...
+<FilesMatch "\.(json|sql|txt|log|md|png|jpe?g|webp|gif|csv|bak|orig|swp)$">
     Require all denied
 </FilesMatch>

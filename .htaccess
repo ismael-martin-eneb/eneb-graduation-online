@@ -1,0 +1,35 @@
+# El DocumentRoot es la raíz del proyecto, pero el navegador no puede ejecutar
+# el código fuente (src/*.jsx). Se sirve la build de Vite (dist/) y se dejan
+# api/ y uploads/ tal cual. Tras cambiar el frontend: npm run build.
+
+Options -Indexes
+DirectoryIndex index.html
+
+# Nada de código fuente, repositorio, dumps ni dependencias por HTTP.
+RedirectMatch 404 ^/(\.git|\.db|\.claude|node_modules|src|scripts)(/|$)
+<FilesMatch "^(salida\.txt|package(-lock)?\.json|vite\.config\.js|\.mcp\.json|\.gitignore|.*\.md|.*\.csv)$">
+    Require all denied
+</FilesMatch>
+
+# El panel no se puede incrustar en otras webs (clickjacking).
+<IfModule mod_headers.c>
+    Header always set X-Frame-Options "SAMEORIGIN"
+    Header always set Content-Security-Policy "frame-ancestors 'self'"
+    Header always set X-Content-Type-Options "nosniff"
+</IfModule>
+
+# Fotos subidas: solo imágenes, nunca código ejecutable.
+RedirectMatch 404 ^/uploads/.*\.(php|phtml|phar|pl|py|cgi|sh|html?|svg)$
+
+<IfModule mod_rewrite.c>
+    RewriteEngine On
+
+    # Raíz -> web pública compilada.
+    RewriteRule ^$ dist/index.html [END]
+
+    # Cualquier ruta que exista dentro de dist/ (index.html, admin.html,
+    # assets/, images/...) se sirve desde ahí, salvo la API y las subidas.
+    RewriteCond %{REQUEST_URI} !^/(api|uploads|dist)/
+    RewriteCond %{DOCUMENT_ROOT}/dist/$1 -f
+    RewriteRule ^(.+)$ dist/$1 [END]
+</IfModule>

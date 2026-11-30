@@ -66,11 +66,12 @@ try {
     // ── Roles ────────────────────────────────────────────────────────────────
     if ($isRoles) {
         if ($method === 'DELETE') {
-            $row = $pdo->prepare('SELECT is_system FROM admin_roles WHERE id = ?');
+            $row = $pdo->prepare('SELECT is_system, permissions FROM admin_roles WHERE id = ?');
             $row->execute([$id]);
             $role = $row->fetch();
             if (!$role) jsonError(404, 'Rol no encontrado');
             if ((int) $role['is_system']) jsonError(409, 'El rol de sistema no se puede eliminar');
+            if ($id === (int) $me['role_id'] && !isSuper($me)) jsonError(403, 'No puedes eliminar tu propio rol');
             $c = $pdo->prepare('SELECT COUNT(*) FROM admin_users WHERE role_id = ?');
             $c->execute([$id]);
             if ((int) $c->fetchColumn() > 0) jsonError(409, 'Hay usuarios con este rol; reasígnalos primero');
@@ -81,23 +82,25 @@ try {
         $name  = trim((string) ($input['name'] ?? ''));
         $desc  = mb_substr(trim((string) ($input['description'] ?? '')), 0, 255);
         $perms = cleanPermissions($input['permissions'] ?? []);
+        // Nadie puede conceder permisos que no tiene (el comodín '*' solo un superadmin)
+        assertCanGrant($me, $perms);
         if ($method === 'POST') {
             if ($name === '' || mb_strlen($name) > 60) jsonError(422, 'Nombre de rol inválido');
-            // Solo un superadmin puede crear roles con comodín total
-            if ($perms === ['*'] && !permissionGranted($me['permissions'], '*')) jsonError(403, 'Solo un superadmin puede conceder acceso total');
             $pdo->prepare('INSERT INTO admin_roles (name, description, permissions) VALUES (?,?,?)')
                 ->execute([$name, $desc, json_encode($perms)]);
             echo json_encode(['success' => true, 'id' => (int) $pdo->lastInsertId()]);
             exit;
         }
         if ($method === 'PUT') {
-            $row = $pdo->prepare('SELECT is_system FROM admin_roles WHERE id = ?');
+            $row = $pdo->prepare('SELECT is_system, permissions FROM admin_roles WHERE id = ?');
             $row->execute([$id]);
             $role = $row->fetch();
             if (!$role) jsonError(404, 'Rol no encontrado');
             if ((int) $role['is_system']) jsonError(409, 'El rol de sistema no se puede modificar');
+            // Tampoco se puede editar un rol que ya tiene permisos que uno no tiene
+            assertCanGrant($me, json_decode((string) $role['permissions'], true) ?: []);
+            if ($id === (int) $me['role_id'] && !isSuper($me)) jsonError(403, 'No puedes modificar tu propio rol');
             if ($name === '' || mb_strlen($name) > 60) jsonError(422, 'Nombre de rol inválido');
-            if ($perms === ['*'] && !permissionGranted($me['permissions'], '*')) jsonError(403, 'Solo un superadmin puede conceder acceso total');
             $pdo->prepare('UPDATE admin_roles SET name=?, description=?, permissions=? WHERE id=?')
                 ->execute([$name, $desc, json_encode($perms), $id]);
             echo json_encode(['success' => true]);
@@ -116,7 +119,7 @@ try {
         validatePassword($password);
         assertCanAssignRole($pdo, $me, $roleId);
         $pdo->prepare('INSERT INTO admin_users (username, email, password_hash, role_id) VALUES (?,?,?,?)')
-            ->execute([$username, $email, password_hash($password, PASSWORD_DEFAULT), $roleId]);
+            ->execute([$username, $email, hashPassword($password), $roleId]);
         echo json_encode(['success' => true, 'id' => (int) $pdo->lastInsertId()]);
         exit;
     }
@@ -125,6 +128,12 @@ try {
     $target->execute([$id]);
     $t = $target->fetch();
     if (!$t) jsonError(404, 'Usuario no encontrado');
+
+    // Solo un superadmin puede modificar o eliminar a otro superadmin
+    $targetIsSuper = roleIsSuper($pdo, (int) $t['role_id']);
+    if ($targetIsSuper && !isSuper($me)) jsonError(403, 'Solo un superadmin puede modificar a otro superadmin');
+    // Un usuario sin acceso total tampoco puede gestionar a quien tiene más permisos que él
+    if (!isSuper($me)) assertCanGrant($me, rolePermissions($pdo, (int) $t['role_id']));
 
     if ($method === 'DELETE') {
         if ($id === (int) $me['id']) jsonError(409, 'No puedes eliminar tu propio usuario');
@@ -150,9 +159,23 @@ try {
         }
         if (!empty($input['password'])) {
             validatePassword((string) $input['password']);
-            $sets[] = 'password_hash = ?'; $vals[] = password_hash((string) $input['password'], PASSWORD_DEFAULT);
+            $sets[] = 'password_hash = ?'; $vals[] = hashPassword((string) $input['password']);
+            // Cierra las sesiones abiertas del usuario
+            $sets[] = 'password_changed_ts = GREATEST(?, COALESCE(password_changed_ts, 0) + 1)'; $vals[] = time();
         }
         if (!$sets) jsonError(422, 'Nada que actualizar');
+
+        // Confirmar con la contraseña propia: cambios sensibles sobre otro superadmin, y
+        // cambiar la contraseña de cualquier otro usuario (evita suplantar a un compañero)
+        $sensitive = !empty($input['password']) || isset($input['role_id']) || isset($input['active']);
+        $otherUser = $id !== (int) $me['id'];
+        if ($otherUser && (($targetIsSuper && $sensitive) || !empty($input['password']))) {
+            $s = $pdo->prepare('SELECT password_hash FROM admin_users WHERE id = ?');
+            $s->execute([$me['id']]);
+            if (!password_verify((string) ($input['my_password'] ?? ''), (string) $s->fetchColumn())) {
+                jsonError(403, 'Confirma la operación con tu contraseña', ['needs_my_password' => true]);
+            }
+        }
 
         // No permitir degradar/desactivar al último superadmin ni a uno mismo
         $demoting = (isset($input['active']) && !$input['active']) || isset($input['role_id']);
@@ -176,16 +199,45 @@ try {
 
 jsonError(400, 'Petición no válida');
 
-/** ¿El rol tiene acceso total? */
-function roleIsSuper(PDO $pdo, int $roleId): bool
+/** Permisos de un rol (array vacío si no existe). */
+function rolePermissions(PDO $pdo, int $roleId): array
 {
     $s = $pdo->prepare('SELECT permissions FROM admin_roles WHERE id = ?');
     $s->execute([$roleId]);
     $p = json_decode((string) $s->fetchColumn(), true);
-    return is_array($p) && in_array('*', $p, true);
+    return is_array($p) ? $p : [];
 }
 
-/** El rol debe existir; asignar un rol superadmin requiere serlo (anti-escalada). */
+/** ¿El rol tiene acceso total? */
+function roleIsSuper(PDO $pdo, int $roleId): bool
+{
+    return in_array('*', rolePermissions($pdo, $roleId), true);
+}
+
+/** ¿El usuario actual tiene acceso total? */
+function isSuper(array $me): bool
+{
+    return in_array('*', $me['permissions'], true);
+}
+
+/**
+ * Anti-escalada: un usuario sin acceso total solo puede conceder (en roles) o
+ * gestionar (en usuarios) permisos que él mismo tiene.
+ */
+function assertCanGrant(array $me, array $perms): void
+{
+    if (isSuper($me)) {
+        return;
+    }
+    if (in_array('*', $perms, true)) {
+        jsonError(403, 'Solo un superadmin puede conceder acceso total');
+    }
+    if (array_diff($perms, $me['permissions'])) {
+        jsonError(403, 'No puedes conceder permisos que tú no tienes');
+    }
+}
+
+/** El rol debe existir y no dar más permisos de los que tiene quien lo asigna. */
 function assertCanAssignRole(PDO $pdo, array $me, int $roleId): void
 {
     $s = $pdo->prepare('SELECT COUNT(*) FROM admin_roles WHERE id = ?');
@@ -193,7 +245,5 @@ function assertCanAssignRole(PDO $pdo, array $me, int $roleId): void
     if (!(int) $s->fetchColumn()) {
         jsonError(422, 'Rol inválido');
     }
-    if (roleIsSuper($pdo, $roleId) && !permissionGranted($me['permissions'], '*')) {
-        jsonError(403, 'Solo un superadmin puede asignar el rol Superadmin');
-    }
+    assertCanGrant($me, rolePermissions($pdo, $roleId));
 }

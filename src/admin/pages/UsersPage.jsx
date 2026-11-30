@@ -78,25 +78,30 @@ export default function UsersPage() {
           </div>
         </>
       )}
-      {dialog?.type === "user" && <UserModal item={dialog.item} roles={data.roles} onClose={() => setDialog(null)} onSaved={() => { setDialog(null); load(); }} />}
+      {dialog?.type === "user" && <UserModal item={dialog.item} roles={data.roles} meId={me.id} onClose={() => setDialog(null)} onSaved={() => { setDialog(null); load(); }} />}
       {dialog?.type === "role" && <RoleModal item={dialog.item} permissions={data.permissions} onClose={() => setDialog(null)} onSaved={() => { setDialog(null); load(); }} />}
     </div>
   );
 }
 
 /** Alta/edición de usuario. En edición, la contraseña vacía = no cambiarla. */
-function UserModal({ item, roles, onClose, onSaved }) {
+function UserModal({ item, roles, meId, onClose, onSaved }) {
   const [f, setF] = useState({
-    username: item?.username || "", email: item?.email || "", password: "",
+    username: item?.username || "", email: item?.email || "", password: "", my_password: "",
     role_id: item?.role_id || roles[roles.length - 1]?.id, active: item ? Number(item.active) === 1 : true,
   });
   const [error, setError] = useState("");
   const set = (k) => (e) => setF({ ...f, [k]: e.target.value });
+  // Modificar a otro superadmin exige confirmar con la contraseña propia (lo valida el servidor)
+  const targetIsSuper = !!item && !!roles.find((r) => r.id === item.role_id)?.permissions.includes("*");
+  // ...y también cambiar la contraseña de cualquier otro usuario
+  const needsMyPassword = !!item && item.id !== meId && (targetIsSuper || f.password !== "");
 
   async function save(e) {
     e.preventDefault();
     const body = { email: f.email, role_id: Number(f.role_id), active: f.active ? 1 : 0 };
     if (f.password) body.password = f.password;
+    if (needsMyPassword) body.my_password = f.my_password;
     try {
       if (item) await api("/api/users.php?id=" + item.id, { method: "PUT", json: body });
       else await api("/api/users.php", { method: "POST", json: { ...body, username: f.username, password: f.password } });
@@ -118,6 +123,11 @@ function UserModal({ item, roles, onClose, onSaved }) {
         <label className="perm-grid"><span style={{ display: "flex", gap: 8 }}>
           <input type="checkbox" checked={f.active} onChange={(e) => setF({ ...f, active: e.target.checked })} /> Activo
         </span></label>
+        {needsMyPassword && (
+          <Field label="Tu contraseña" hint="Necesaria para cambiar la contraseña de otro usuario o modificar a un superadministrador">
+            <input type="password" value={f.my_password} onChange={set("my_password")} required autoComplete="current-password" />
+          </Field>
+        )}
         <Alert type="error">{error}</Alert>
         <div className="actions">
           <button type="button" className="btn-ghost" onClick={onClose}>Cancelar</button>

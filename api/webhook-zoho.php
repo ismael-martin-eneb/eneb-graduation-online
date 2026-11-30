@@ -3,7 +3,8 @@
  * ENEB Graduación Online — Webhook receptor de Zoho Forms
  *
  * URL de uso en Zoho Forms:
- *   https://dev-graduados.eneb.es/api/webhook-zoho.php?token=TU_TOKEN_SECRETO
+ *   https://graduados.eneb.es/api/webhook-zoho.php
+ *   con la cabecera X-Webhook-Token: TU_TOKEN_SECRETO  (o ?token=... por compatibilidad)
  *
  * Zoho Forms envía un POST con Content-Type application/json o
  * application/x-www-form-urlencoded según la configuración del formulario.
@@ -64,9 +65,15 @@ if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
 // 4. Verificar token secreto
 // ---------------------------------------------------------------------------
 
-$receivedToken = isset($_GET['token']) ? trim($_GET['token']) : '';
+// Preferible en cabecera (X-Webhook-Token); se mantiene ?token= por compatibilidad con Zoho
+$receivedToken = trim((string) ($_SERVER['HTTP_X_WEBHOOK_TOKEN'] ?? ($_GET['token'] ?? '')));
 
-if (!hash_equals(WEBHOOK_SECRET_TOKEN, $receivedToken)) {
+if (!defined('WEBHOOK_SECRET_TOKEN') || strlen((string) WEBHOOK_SECRET_TOKEN) < 16) {
+    http_response_code(500);
+    error_log('[zoho-webhook] WEBHOOK_SECRET_TOKEN no definido o demasiado corto');
+    exit(json_encode(['error' => 'Server misconfiguration']));
+}
+if (!hash_equals((string) WEBHOOK_SECRET_TOKEN, $receivedToken)) {
     http_response_code(401);
     error_log('[zoho-webhook] Token inválido recibido desde ' . ($_SERVER['REMOTE_ADDR'] ?? 'unknown'));
     exit(json_encode(['error' => 'Unauthorized']));
@@ -129,8 +136,10 @@ if ($nombre === '') {
 }
 if ($id_alumno === '') {
     $errors[] = 'El campo ID de estudiante es obligatorio';
+} elseif (!ctype_digit($id_alumno)) {
+    $errors[] = 'El ID de estudiante debe ser numérico';
 }
-if ($timecreated === '') {
+if ($timecreated <= 0) {
     $errors[] = 'El campo hora agregado es obligatorio';
 }
 
@@ -235,122 +244,20 @@ try {
 }
 
 // ---------------------------------------------------------------------------
-// 8. Consultar datos del alumno en Moodle (prueba los tres sitios)
+// 8. Confirmar al alumno en Moodle (prueba los tres sitios)
 // ---------------------------------------------------------------------------
+// Si Moodle no lo confirma, el registro se conserva pero NO se publica: queda
+// anotado en "Pendientes de revisión" del panel con el motivo.
 
-// $id_alumno ya viene validado del paso 6, no hace falta releer la BD
 $moodleResult = getMoodleEmbajador($id_alumno, $nombre);
+$verify = verifyLeadInMoodle($pdo, [
+    'id' => (int) $insertedId, 'nombre' => $nombre, 'id_alumno' => $id_alumno,
+    'campus' => '', 'timecreated' => $timecreated,
+], false, $moodleResult);
 
-if (!$moodleResult['found']) {
-    if (($moodleResult['reason'] ?? '') === 'name_mismatch') {
-        error_log(sprintf(
-            '[zoho-webhook] Nombre no coincide para id_alumno=%s: Zoho="%s" Moodle="%s" score=%.1f%%',
-            $id_alumno, $moodleResult['zoho_name'], $moodleResult['moodle_name'], $moodleResult['score']
-        ));
-        http_response_code(422);
-        exit(json_encode([
-            'error'       => 'El nombre de Zoho no coincide con el registrado en Moodle',
-            'id_alumno'   => $id_alumno,
-            'zoho_name'   => $moodleResult['zoho_name'],
-            'moodle_name' => $moodleResult['moodle_name'],
-            'score'       => $moodleResult['score'],
-            'min_score'   => $moodleResult['min_score'],
-        ]));
-    }
-
-    error_log('[zoho-webhook] Ningún sitio Moodle devolvió datos para id_alumno=' . $id_alumno);
-    http_response_code(404);
-    exit(json_encode([
-        'error'     => 'Alumno no encontrado en ningún campus Moodle',
-        'id_alumno' => $id_alumno,
-        'sites'     => $moodleResult['errors'] ?? [],
-    ]));
-}
-
-// Actualizo el registro con el país obtenido de Moodle (si existe)
-$pais = $moodleResult['data']['pais'] ?? null;
-if ($pais !== null) {
-    try {
-        $updateSql = 'UPDATE ' . DB_TABLE_ZOHO_LEADS . ' SET pais = :pais, campus = :campus WHERE id = :id';
-        $updateStmt = $pdo->prepare($updateSql);
-        $updateStmt->execute([
-            ':pais' => $pais,
-            ':campus' => $moodleResult['site'],
-            ':id'   => $insertedId,
-        ]);
-    } catch (PDOException $e) {
-        error_log('[zoho-webhook] DB error al actualizar país: ' . $e->getMessage());
-    }
-}
-
-$programas = $moodleResult['data']['programas'] ?? [];
-if (!empty($programas)) {
-    try {
-        // Moodle devuelve: curso (string nombre), categoria (int id del curso), nota (double)
-        $graduationDate = date('Y-m-d', $timecreated);
-
-        // Preparar sentencias reutilizables fuera del bucle
-        $checkProgSql  = 'SELECT id FROM ' . DB_TABLE_PROGRAMAS . ' WHERE id_curso = :id_curso AND campus = :campus LIMIT 1';
-        $checkProgStmt = $pdo->prepare($checkProgSql);
-
-        $insertProgSql  = 'INSERT INTO ' . DB_TABLE_PROGRAMAS . ' (id_curso, name, campus) VALUES (:id_curso, :name, :campus)';
-        $insertProgStmt = $pdo->prepare($insertProgSql);
-
-        $checkGradSql  = 'SELECT COUNT(*) FROM ' . DB_TABLE_GRADUADOS . ' WHERE id_alumno = :id_alumno AND program_id = :program_id';
-        $checkGradStmt = $pdo->prepare($checkGradSql);
-
-        $insertGradSql  = 'INSERT INTO ' . DB_TABLE_GRADUADOS . ' (id_alumno, program_id, graduation_date, grade, cumlaude)
-                           VALUES (:id_alumno, :program_id, :graduation_date, :grade, :cumlaude)';
-        $insertGradStmt = $pdo->prepare($insertGradSql);
-
-        foreach ($programas as $prog) {
-            $idCurso        = (int)   $prog['curso_id'];  // ID del curso en Moodle
-            $nombrePrograma = (string) $prog['curso'];     // Nombre del programa
-            $nota           = (float)  $prog['nota'];
-            $cumlaude       = !empty($prog['cumlaude']) ? 1 : 0; // booleano de Moodle
-            // fecha_fin = 0 significa sin fecha; en ese caso usamos timecreated del formulario
-            $fechaGrad      = !empty($prog['fecha_fin'])
-                ? date('Y-m-d', (int) $prog['fecha_fin'])
-                : $graduationDate;
-
-            // 1. Obtener o crear el programa en eneb_programs
-            $checkProgStmt->execute([
-                ':id_curso' => $idCurso,
-                ':campus'   => $moodleResult['site'],
-            ]);
-            $existingProg = $checkProgStmt->fetch(PDO::FETCH_ASSOC);
-
-            if ($existingProg) {
-                $programId = (int) $existingProg['id'];
-            } else {
-                $insertProgStmt->execute([
-                    ':id_curso' => $idCurso,
-                    ':name'     => $nombrePrograma,
-                    ':campus'   => $moodleResult['site'],
-                ]);
-                $programId = (int) $pdo->lastInsertId();
-            }
-
-            // 2. Registrar la graduación en eneb_graduates (si no existe ya)
-            $checkGradStmt->execute([
-                ':id_alumno'  => $insertedId,
-                ':program_id' => $programId,
-            ]);
-            $gradExists = (int) $checkGradStmt->fetchColumn();
-
-            if ($gradExists === 0) {
-                $insertGradStmt->execute([
-                    ':id_alumno'       => $insertedId,
-                    ':program_id'      => $programId,
-                    ':graduation_date' => $fechaGrad,
-                    ':grade'           => $nota,
-                    ':cumlaude'        => $cumlaude,
-                ]);
-            }
-        }
-    } catch (PDOException $e) {
-        error_log('[zoho-webhook] DB error al insertar programas/graduados: ' . $e->getMessage());
-    }
+if ($verify['status'] !== 'confirmado') {
+    error_log(sprintf('[zoho-webhook] id_alumno=%s pendiente de revisión: %s %s',
+        $id_alumno, $verify['status'], json_encode($verify['detalle'], JSON_UNESCAPED_UNICODE)));
 }
 
 // ---------------------------------------------------------------------------
@@ -397,26 +304,27 @@ if ($foto !== null && $foto !== '') {
         } else {
             $imageData = $dl['data'];
 
-            // Detectar extensión por MIME
-            $ext = 'jpg';
-            if (function_exists('finfo_open')) {
-                $finfo = finfo_open(FILEINFO_MIME_TYPE);
-                $mime  = (string) finfo_buffer($finfo, $imageData);
-                finfo_close($finfo);
-                if ($mime === 'image/png') {
-                    $ext = 'png';
-                }
+            // Solo imágenes reales (MIME detectado sobre el contenido, no la extensión)
+            $finfo = new finfo(FILEINFO_MIME_TYPE);
+            $mime  = (string) $finfo->buffer($imageData);
+            $ext   = ['image/jpeg' => 'jpg', 'image/png' => 'png', 'image/webp' => 'webp'][$mime] ?? null;
+
+            // Guardar en uploads/fotos/ (fuera de dist/, servido tal cual por .htaccess)
+            $uploadsDir = __DIR__ . '/../uploads/fotos';
+            if (!is_dir($uploadsDir) && !mkdir($uploadsDir, 0775, true) && !is_dir($uploadsDir)) {
+                $uploadsDir = '';
             }
+            // Nombre generado en el servidor y único por registro: un envío (aunque quede
+            // pendiente de revisión) nunca puede sobrescribir la foto de otro alumno
+            $fileName = 'lead-' . (int) $insertedId . '-' . bin2hex(random_bytes(8)) . '.' . $ext;
+            $filePath = $uploadsDir . '/' . $fileName;
 
-            // Guardar en images/
-            $imagesDir = realpath(__DIR__ . '/../images') . '/';
-            $fileName  = $id_alumno . '.' . $ext;
-            $filePath  = $imagesDir . $fileName;
-
-            if (file_put_contents($filePath, $imageData) === false) {
+            if ($ext === null) {
+                error_log('[zoho-webhook] Foto descartada: tipo no permitido (' . $mime . ') id_alumno=' . $id_alumno);
+            } elseif ($uploadsDir === '' || file_put_contents($filePath, $imageData) === false) {
                 error_log('[zoho-webhook] No se pudo guardar la imagen en ' . $filePath);
             } else {
-                $fotoUrl = rtrim(REDIRECT_URI, '/') . '/images/' . $fileName;
+                $fotoUrl = '/uploads/fotos/' . $fileName;
                 $pdo->prepare('UPDATE ' . DB_TABLE_ZOHO_LEADS . ' SET foto = :foto WHERE id = :id')
                     ->execute([':foto' => $fotoUrl, ':id' => $insertedId]);
                 error_log('[zoho-webhook] Foto guardada: ' . $fotoUrl);
@@ -431,13 +339,12 @@ if ($foto !== null && $foto !== '') {
 // 10. Respuesta de éxito
 // ---------------------------------------------------------------------------
 
-http_response_code(201);
+// Sin datos de Moodle en la respuesta: solo el estado del registro.
+// 201 = publicado; 202 = guardado pero pendiente de revisión en el panel.
+http_response_code($verify['status'] === 'confirmado' ? 201 : 202);
 exit(json_encode([
-    'status'    => 'ok',
-    'id'        => $insertedId,
-    'id_alumno' => $id_alumno,
-    'site'      => $moodleResult['site'],
-    'moodle'    => $moodleResult['data'],
+    'status' => $verify['status'] === 'confirmado' ? 'ok' : 'pendiente_revision',
+    'id'     => (int) $insertedId,
 ]));
 
 

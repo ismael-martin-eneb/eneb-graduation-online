@@ -2,12 +2,13 @@
 /**
  * API de autenticación del panel.
  *
- *   GET  /api/auth.php            → estado: {user|null, csrf, needsSetup}
+ *   GET  /api/auth.php            → estado: {user|null, csrf, needsSetup, webSetup}
  *   POST /api/auth.php?action=login            {username, password}
  *   POST /api/auth.php?action=logout
  *   POST /api/auth.php?action=change_password  {current_password, new_password}
  *   POST /api/auth.php?action=setup            {setup_key, username, email, password}
- *        → solo si no existe ningún usuario; setup_key = ADMIN_PASSWORD de config.php
+ *        → solo si no existe ningún usuario y ADMIN_SETUP_KEY (≥ 20 caracteres) está
+ *          definida en config.php. Alternativa recomendada: php api/create-admin.php
  */
 
 declare(strict_types=1);
@@ -16,45 +17,76 @@ require_once __DIR__ . '/auth-lib.php';
 apiBootstrap(['GET', 'POST']);
 
 $pdo = getDb();
+
+// El esquema lo crea api/migrate.php; aquí solo como respaldo si aún no existe.
 try {
-    ensureAuthSchema($pdo);
+    $userCount = (int) $pdo->query('SELECT COUNT(*) FROM admin_users')->fetchColumn();
 } catch (\PDOException $e) {
-    error_log('[auth] schema: ' . $e->getMessage());
-    jsonError(500, 'No se pudo preparar el esquema de usuarios');
+    try {
+        ensureAuthSchema($pdo);
+        $userCount = 0;
+    } catch (\PDOException $e2) {
+        error_log('[auth] schema: ' . $e2->getMessage());
+        jsonError(500, 'No se pudo preparar el esquema de usuarios');
+    }
 }
 startSecureSession();
 
-$userCount  = (int) $pdo->query('SELECT COUNT(*) FROM admin_users')->fetchColumn();
 $needsSetup = $userCount === 0;
+$webSetup   = defined('ADMIN_SETUP_KEY') && is_string(ADMIN_SETUP_KEY) && strlen(ADMIN_SETUP_KEY) >= 20;
 
 if ($_SERVER['REQUEST_METHOD'] === 'GET') {
-    echo json_encode(['user' => currentUser(), 'csrf' => csrfToken(), 'needsSetup' => $needsSetup]);
+    echo json_encode(['user' => currentUser(), 'csrf' => csrfToken(), 'needsSetup' => $needsSetup, 'webSetup' => $webSetup]);
     exit;
 }
 
-$input  = json_decode(file_get_contents('php://input') ?: '', true) ?: [];
 $action = $_GET['action'] ?? '';
-$ip     = substr($_SERVER['REMOTE_ADDR'] ?? 'unknown', 0, 45);
+$ip     = clientIp();
+
+// login y setup no llevan CSRF (aún no hay sesión): exigir JSON obliga al navegador
+// a hacer preflight CORS, lo que impide enviarlos desde un formulario de otro sitio.
+if (in_array($action, ['login', 'setup'], true)
+    && stripos($_SERVER['CONTENT_TYPE'] ?? '', 'application/json') !== 0) {
+    jsonError(415, 'Se esperaba JSON');
+}
+
+$input = json_decode(file_get_contents('php://input') ?: '', true) ?: [];
+
+/** Nº de intentos fallidos recientes que cumplen la condición. */
+function recentFailures(PDO $pdo, string $where, array $params, int $minutes): int
+{
+    $q = $pdo->prepare("SELECT COUNT(*) FROM login_attempts WHERE $where AND created_at > (NOW() - INTERVAL $minutes MINUTE)");
+    $q->execute($params);
+    return (int) $q->fetchColumn();
+}
 
 // ── Login ────────────────────────────────────────────────────────────────────
 if ($action === 'login') {
-    $username = mb_strtolower(trim((string) ($input['username'] ?? '')));
+    $username = mb_substr(mb_strtolower(trim((string) ($input['username'] ?? ''))), 0, 60);
     $password = (string) ($input['password'] ?? '');
 
-    // Rate limiting: 5 fallos / 15 min por IP o por usuario
+    // Límites de intentos fallidos (15 min):
+    //  - 5 por IP+usuario: frena la fuerza bruta sin que un tercero pueda bloquear
+    //    a un usuario desde otra IP.
+    //  - 30 por IP: frena el barrido de muchos usuarios desde un mismo origen.
+    //  - Por usuario (cualquier IP) no se bloquea; a partir de 5 fallos se añade un
+    //    retardo creciente (máx. 3 s) que hace inviable la fuerza bruta distribuida.
     $pdo->exec('DELETE FROM login_attempts WHERE created_at < (NOW() - INTERVAL 1 DAY)');
-    $q = $pdo->prepare('SELECT COUNT(*) FROM login_attempts WHERE (ip = ? OR username = ?) AND created_at > (NOW() - INTERVAL 15 MINUTE)');
-    $q->execute([$ip, $username]);
-    if ((int) $q->fetchColumn() >= 5) {
+    if (recentFailures($pdo, 'ip = ? AND username = ?', [$ip, $username], 15) >= 5
+        || recentFailures($pdo, 'ip = ?', [$ip], 15) >= 30) {
         jsonError(429, 'Demasiados intentos. Inténtalo de nuevo en 15 minutos.');
     }
+    $userFails = recentFailures($pdo, 'username = ?', [$username], 15);
+    if ($userFails >= 5) {
+        sleep(min(3, $userFails - 4));
+    }
 
-    $stmt = $pdo->prepare('SELECT id, password_hash, active FROM admin_users WHERE username = ?');
+    $stmt = $pdo->prepare('SELECT id, password_hash, active, password_changed_ts FROM admin_users WHERE username = ?');
     $stmt->execute([$username]);
     $row = $stmt->fetch();
 
-    // password_verify también se ejecuta si el usuario no existe (tiempo constante)
-    $hash = $row['password_hash'] ?? '$2y$10$usesomesillystringforsalt.invalidhashinvalidhashinvalidhash';
+    // password_verify se ejecuta siempre con el mismo coste (tiempo constante)
+    $hash = $row['password_hash'] ?? ADMIN_DUMMY_HASH;
     $ok   = password_verify($password, $hash) && $row && (int) $row['active'] === 1;
 
     if (!$ok) {
@@ -63,13 +95,16 @@ if ($action === 'login') {
         jsonError(401, 'Usuario o contraseña incorrectos');
     }
 
-    session_regenerate_id(true); // evita fijación de sesión
-    $_SESSION['user_id'] = (int) $row['id'];
-    $_SESSION['csrf']    = bin2hex(random_bytes(32));
-    $pdo->prepare('UPDATE admin_users SET last_login = NOW() WHERE id = ?')->execute([$row['id']]);
-    $pdo->prepare('DELETE FROM login_attempts WHERE username = ?')->execute([$username]);
+    // Unificar el coste de los hashes antiguos
+    if (password_needs_rehash($hash, PASSWORD_BCRYPT, ADMIN_HASH_OPTIONS)) {
+        $pdo->prepare('UPDATE admin_users SET password_hash = ? WHERE id = ?')->execute([hashPassword($password), $row['id']]);
+    }
 
-    echo json_encode(['user' => currentUser(), 'csrf' => csrfToken(), 'needsSetup' => false]);
+    loginSession((int) $row['id'], (int) $row['password_changed_ts']);
+    $pdo->prepare('UPDATE admin_users SET last_login = NOW() WHERE id = ?')->execute([$row['id']]);
+    $pdo->prepare('DELETE FROM login_attempts WHERE ip = ? AND username = ?')->execute([$ip, $username]);
+
+    echo json_encode(['user' => currentUser(), 'csrf' => csrfToken(), 'needsSetup' => false, 'webSetup' => $webSetup]);
     exit;
 }
 
@@ -78,8 +113,17 @@ if ($action === 'setup') {
     if (!$needsSetup) {
         jsonError(403, 'La instalación ya está configurada');
     }
+    if (!$webSetup) {
+        jsonError(403, 'La configuración web está desactivada. Crea el superadmin con: php api/create-admin.php');
+    }
+    // Mismo registro de intentos que el login, con un usuario reservado
+    if (recentFailures($pdo, 'ip = ? AND username = ?', [$ip, '#setup'], 15) >= 5
+        || recentFailures($pdo, 'username = ?', ['#setup'], 60) >= 20) {
+        jsonError(429, 'Demasiados intentos. Inténtalo más tarde.');
+    }
     $key = (string) ($input['setup_key'] ?? '');
-    if (!defined('ADMIN_PASSWORD') || !hash_equals((string) ADMIN_PASSWORD, $key)) {
+    if (!hash_equals((string) ADMIN_SETUP_KEY, $key)) {
+        $pdo->prepare('INSERT INTO login_attempts (ip, username) VALUES (?, ?)')->execute([$ip, '#setup']);
         error_log('[auth] setup con clave incorrecta ip=' . $ip);
         jsonError(401, 'Clave de instalación incorrecta');
     }
@@ -95,13 +139,17 @@ if ($action === 'setup') {
     validatePassword($password);
 
     $roleId = (int) $pdo->query("SELECT id FROM admin_roles WHERE name = 'Superadmin'")->fetchColumn();
-    $pdo->prepare('INSERT INTO admin_users (username, email, password_hash, role_id) VALUES (?, ?, ?, ?)')
-        ->execute([$username, $email, password_hash($password, PASSWORD_DEFAULT), $roleId]);
+    // Inserción condicional atómica: si dos peticiones llegan a la vez, solo una crea el usuario
+    $ins = $pdo->prepare('INSERT INTO admin_users (username, email, password_hash, role_id)
+        SELECT ?, ?, ?, ? FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM admin_users)');
+    $ins->execute([$username, $email, hashPassword($password), $roleId]);
+    if ($ins->rowCount() !== 1) {
+        jsonError(403, 'La instalación ya está configurada');
+    }
 
-    session_regenerate_id(true);
-    $_SESSION['user_id'] = (int) $pdo->lastInsertId();
-    $_SESSION['csrf']    = bin2hex(random_bytes(32));
-    echo json_encode(['user' => currentUser(), 'csrf' => csrfToken(), 'needsSetup' => false]);
+    error_log('[auth] superadmin creado por setup web user=' . $username . ' ip=' . $ip);
+    loginSession((int) $pdo->lastInsertId(), 0);
+    echo json_encode(['user' => currentUser(), 'csrf' => csrfToken(), 'needsSetup' => false, 'webSetup' => $webSetup]);
     exit;
 }
 
@@ -120,13 +168,17 @@ if ($action === 'change_password') {
     $stmt = $pdo->prepare('SELECT password_hash FROM admin_users WHERE id = ?');
     $stmt->execute([$user['id']]);
     if (!password_verify((string) ($input['current_password'] ?? ''), (string) $stmt->fetchColumn())) {
-        jsonError(401, 'La contraseña actual no es correcta');
+        jsonError(403, 'La contraseña actual no es correcta');
     }
     $new = (string) ($input['new_password'] ?? '');
     validatePassword($new);
-    $pdo->prepare('UPDATE admin_users SET password_hash = ? WHERE id = ?')
-        ->execute([password_hash($new, PASSWORD_DEFAULT), $user['id']]);
-    echo json_encode(['success' => true]);
+    // password_changed_ts cierra las demás sesiones abiertas de este usuario
+    // Nueva "versión" de contraseña: distinta de la actual aunque coincida el segundo
+    $ver = max(time(), (int) $pdo->query('SELECT password_changed_ts FROM admin_users WHERE id = ' . (int) $user['id'])->fetchColumn() + 1);
+    $pdo->prepare('UPDATE admin_users SET password_hash = ?, password_changed_ts = ? WHERE id = ?')
+        ->execute([hashPassword($new), $ver, $user['id']]);
+    loginSession((int) $user['id'], $ver); // esta sesión sigue abierta, con ID nuevo
+    echo json_encode(['success' => true, 'csrf' => csrfToken()]);
     exit;
 }
 

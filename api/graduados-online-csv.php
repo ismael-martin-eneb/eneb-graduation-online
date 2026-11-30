@@ -174,9 +174,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     ]);
                     $inserted_count++;
 
-                    // Lanzar la lógica de consulta a Moodle
-                    $moodleResult = getMoodleEmbajador_cli((string) $id_alumno, $campus);
-                    $moodleStatus = $moodleResult['found'] ? 'ok' : 'not_found';
+                    // Confirmar en Moodle y guardar la graduación; si no cuadra,
+                    // queda en "Pendientes de revisión" (no se publica)
+                    $verify = verifyLeadInMoodle($pdo, [
+                        'id' => (int) $pdo->lastInsertId(), 'nombre' => $nombre, 'id_alumno' => (string) $id_alumno,
+                        'campus' => $campus, 'timecreated' => $timecreated,
+                    ]);
+                    $moodleStatus = $verify['status'];
                     
                     $results[] = [
                         'nombre' => $nombre,
@@ -190,7 +194,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
             } catch (\Exception $e) {
                 error_log('[graduados-online-csv] Error procesando fila ' . ($idx + 1) . ': ' . $e->getMessage());
-                $errors[] = "Fila " . ($idx + 1) . ": " . $e->getMessage();
+                $errors[] = "Fila " . ($idx + 1) . ": no se pudo guardar (ver registro del servidor)";
             }
         }
 
@@ -207,7 +211,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     } catch (\PDOException $e) {
         http_response_code(500);
         error_log('[graduados-online-csv] DB error: ' . $e->getMessage());
-        exit(json_encode(['error' => 'Error en base de datos: ' . $e->getMessage()]));
+        exit(json_encode(['error' => 'Error en base de datos']));
     }
     exit;
 }

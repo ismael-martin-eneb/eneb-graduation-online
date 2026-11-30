@@ -33,6 +33,8 @@ const ADMIN_PERMISSIONS = [
     'graduates.view'   => 'Ver graduados online',
     'graduates.edit'   => 'Editar datos de graduados online',
     'graduates.delete' => 'Eliminar graduados online',
+    'graduates.review' => 'Revisar graduados pendientes (comprobar con Moodle, descartar)',
+    'graduates.force'  => 'Confirmar graduados aunque el nombre no coincida con Moodle',
     'photos.upload'    => 'Subir fotos de graduados',
     'photos.delete'    => 'Eliminar fotos de graduados',
     'csv.online.import' => 'Importar CSV de graduados online',
@@ -51,7 +53,7 @@ function defaultRoles(): array
     return [
         'Superadmin' => ['Acceso total', ['*']],
         'Editor' => ['Gestiona graduados online y presenciales (sin usuarios)',
-            array_values(array_diff($all, ['users.manage', 'roles.manage']))],
+            array_values(array_diff($all, ['users.manage', 'roles.manage', 'graduates.force']))],
         'Presenciales' => ['Gestiona solo graduados presenciales',
             ['presenciales.view', 'presenciales.import', 'presenciales.delete', 'presenciales.pdf']],
         'Solo lectura' => ['Consulta sin modificar', ['graduates.view', 'presenciales.view']],
@@ -118,7 +120,11 @@ function getDb(): PDO
     return $pdo;
 }
 
-/** Crea las tablas de usuarios/roles si no existen (idempotente). */
+/**
+ * Crea las tablas de usuarios/roles si no existen (idempotente).
+ * Se ejecuta desde api/migrate.php y, como respaldo, desde auth.php solo si
+ * la tabla admin_users todavía no existe.
+ */
 function ensureAuthSchema(PDO $pdo): void
 {
     $pdo->exec('CREATE TABLE IF NOT EXISTS admin_roles (
@@ -138,6 +144,7 @@ function ensureAuthSchema(PDO $pdo): void
         active TINYINT(1) NOT NULL DEFAULT 1,
         created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
         last_login DATETIME NULL,
+        password_changed_ts INT UNSIGNED NULL,
         FOREIGN KEY (role_id) REFERENCES admin_roles(id)
     ) CHARACTER SET utf8mb4');
     $pdo->exec('CREATE TABLE IF NOT EXISTS login_attempts (
@@ -159,18 +166,71 @@ function ensureAuthSchema(PDO $pdo): void
 
 const ADMIN_SESSION_IDLE_SECONDS = 28800; // 8 h de inactividad
 
+/** Opciones de hash fijas: el login tarda lo mismo exista o no el usuario. */
+const ADMIN_HASH_OPTIONS = ['cost' => 12];
+
+/** Hash bcrypt (coste 12) de un valor aleatorio: para password_verify con usuarios inexistentes. */
+const ADMIN_DUMMY_HASH = '$2y$12$aErEaZLvkflMttnQ20/G9uoq8UclRIUYHkrpBaWaU3AbG4M6ADjyS';
+
+/** Hash de contraseña del panel. */
+function hashPassword(string $password): string
+{
+    return password_hash($password, PASSWORD_BCRYPT, ADMIN_HASH_OPTIONS);
+}
+
+/**
+ * IP del cliente. Si la petición llega desde un proxy de confianza
+ * (TRUSTED_PROXIES en config.php), se usa el primer X-Forwarded-For.
+ */
+function clientIp(): string
+{
+    $ip = $_SERVER['REMOTE_ADDR'] ?? 'unknown';
+    $trusted = defined('TRUSTED_PROXIES') ? (array) TRUSTED_PROXIES : [];
+    if ($trusted && in_array($ip, $trusted, true) && !empty($_SERVER['HTTP_X_FORWARDED_FOR'])) {
+        $first = trim(explode(',', (string) $_SERVER['HTTP_X_FORWARDED_FOR'])[0]);
+        if (filter_var($first, FILTER_VALIDATE_IP)) {
+            $ip = $first;
+        }
+    }
+    return substr($ip, 0, 45);
+}
+
+/**
+ * ¿La cookie de sesión debe ir con Secure? Sí salvo en localhost (desarrollo).
+ * Así no depende de que el proxy TLS envíe X-Forwarded-Proto.
+ */
+function sessionCookieSecure(): bool
+{
+    if (defined('ADMIN_COOKIE_SECURE')) {
+        return (bool) ADMIN_COOKIE_SECURE;
+    }
+    $host = strtolower(preg_replace('/:\d+$/', '', (string) ($_SERVER['HTTP_HOST'] ?? '')));
+    return !in_array($host, ['localhost', '127.0.0.1', '::1', '[::1]'], true);
+}
+
+/**
+ * Inicia sesión autenticada para un usuario (regenera ID y CSRF).
+ * $pwdVersion = admin_users.password_changed_ts con el que se abre la sesión:
+ * si después cambia (nueva contraseña), la sesión deja de ser válida.
+ */
+function loginSession(int $userId, int $pwdVersion): void
+{
+    session_regenerate_id(true); // evita fijación de sesión
+    $_SESSION['user_id'] = $userId;
+    $_SESSION['pwd_ver'] = $pwdVersion;
+    $_SESSION['csrf']    = bin2hex(random_bytes(32));
+}
+
 function startSecureSession(): void
 {
     if (session_status() === PHP_SESSION_ACTIVE) {
         return;
     }
-    $https = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')
-        || (($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '') === 'https');
     session_name('eneb_admin');
     session_set_cookie_params([
         'lifetime' => 0,
         'path'     => '/',
-        'secure'   => $https,
+        'secure'   => sessionCookieSecure(),
         'httponly' => true,
         'samesite' => 'Lax',
     ]);
@@ -223,15 +283,19 @@ function currentUser(): ?array
         return null;
     }
     $stmt = getDb()->prepare(
-        'SELECT u.id, u.username, u.email, u.active, r.id AS role_id, r.name AS role, r.permissions
+        'SELECT u.id, u.username, u.email, u.active, u.password_changed_ts AS pwd_changed,
+                r.id AS role_id, r.name AS role, r.permissions
          FROM admin_users u JOIN admin_roles r ON r.id = u.role_id WHERE u.id = ?'
     );
     $stmt->execute([(int) $_SESSION['user_id']]);
     $u = $stmt->fetch();
-    if (!$u || !(int) $u['active']) {
+    // Usuario borrado/desactivado, o contraseña cambiada después de iniciar esta sesión
+    $stale = $u && (int) $u['pwd_changed'] !== (int) ($_SESSION['pwd_ver'] ?? 0);
+    if (!$u || !(int) $u['active'] || $stale) {
         $_SESSION = [];
         return null;
     }
+    unset($u['pwd_changed']);
     $perms = json_decode((string) $u['permissions'], true);
     $u['permissions'] = is_array($perms) ? $perms : [];
     unset($u['active']);

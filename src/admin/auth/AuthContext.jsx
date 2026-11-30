@@ -20,7 +20,7 @@ export function AuthProvider({ children }) {
   /** Aplica la respuesta de /api/auth.php (usuario + CSRF + needsSetup). */
   const apply = useCallback((data) => {
     setCsrf(data.csrf);
-    setState({ loading: false, user: data.user || null, needsSetup: !!data.needsSetup });
+    setState({ loading: false, user: data.user || null, needsSetup: !!data.needsSetup, webSetup: !!data.webSetup });
   }, []);
 
   const refresh = useCallback(async () => {
@@ -48,8 +48,12 @@ export function AuthProvider({ children }) {
       try { await api("/api/auth.php?action=logout", { method: "POST" }); } catch { /* da igual */ }
       await refresh();
     },
-    changePassword: (current_password, new_password) =>
-      api("/api/auth.php?action=change_password", { method: "POST", json: { current_password, new_password } }),
+    // El servidor regenera la sesión (y cierra las demás): hay que guardar el CSRF nuevo
+    changePassword: async (current_password, new_password) => {
+      const data = await api("/api/auth.php?action=change_password", { method: "POST", json: { current_password, new_password } });
+      setCsrf(data.csrf);
+      return data;
+    },
   }), [state, apply, refresh]);
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

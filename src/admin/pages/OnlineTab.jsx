@@ -8,7 +8,7 @@ import CsvImportModal from "../components/CsvImportModal.jsx";
 import { Alert, Field, Modal, Spinner } from "../components/ui.jsx";
 
 /** Construye el FormData de una acción sobre un lead. */
-function leadForm(leadId, fields) {
+export function leadForm(leadId, fields) {
   const fd = new FormData();
   fd.append("lead_id", leadId);
   Object.entries(fields).forEach(([k, v]) => fd.append(k, v));
@@ -190,7 +190,7 @@ function UploadModal({ lead, field, file: initialFile, onClose, onUploaded }) {
 }
 
 /** Modal de edición de datos del graduado (nombre, ID Moodle, frase, país). */
-function EditModal({ lead, onClose, onSaved }) {
+export function EditModal({ lead, onClose, onSaved }) {
   const [f, setF] = useState({
     nombre: lead.nombre || "", id_alumno: lead.id_alumno || "", frase: lead.frase || "",
     pais: lead.pais ? countryLabel([lead.pais, (COUNTRIES.find((c) => c[0] === lead.pais) || [0, ""])[1]]).replace(/ - $/, "") : "",

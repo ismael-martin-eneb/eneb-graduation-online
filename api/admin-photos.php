@@ -258,8 +258,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             http_response_code(502);
             error_log('[admin-photos] Error Google AI para lead_id=' . $leadId . ': ' . ($aiResult['error'] ?? 'unknown'));
             exit(json_encode([
-                'error'  => 'Error al procesar la imagen con Google AI',
-                'detail' => $aiResult['error'] ?? '',
+                'error'  => 'Error al procesar la imagen con Google AI'
             ]));
         }
 
@@ -291,8 +290,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         http_response_code(502);
         error_log('[admin-photos] Error S3 para lead_id=' . $leadId . ': ' . ($s3Result['error'] ?? 'unknown'));
         exit(json_encode([
-            'error'  => 'Error al subir la imagen a S3',
-            'detail' => $s3Result['error'] ?? '',
+            'error'  => 'Error al subir la imagen a S3'
         ]));
     }
 

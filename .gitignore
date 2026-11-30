@@ -1,5 +1,7 @@
 .claude/settings.local.json
-.htaccess
+
+# Fotos recibidas por el webhook (datos, no código)
+/uploads/
 
 # Configuración del webhook (contiene credenciales)
 api/config.php

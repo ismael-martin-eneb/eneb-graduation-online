@@ -1,4 +1,4 @@
-﻿# ENEB · Graduación Online
+# ENEB · Graduación Online
 
 Web pública de graduados (`index.html`) + panel de administración (`admin.html`).
 Frontend **React + Vite**; backend **PHP + MySQL** (`api/`).
@@ -15,29 +15,46 @@ src/admin/                Panel admin
 public/                   Estáticos (assets/, images/)
 api/                      Endpoints PHP
   auth-lib.php            Sesión, CSRF, catálogo de permisos y roles por defecto
-  auth.php / users.php    Login, setup, usuarios y roles
-  migrations/auth.sql     Esquema de referencia (se crea solo)
+  auth.php / users.php    Login, usuarios y roles
+  revision.php            Pendientes de revisión (alumnos sin confirmar en Moodle)
+  migrate.php             Migraciones de esquema (CLI, idempotente y solo aditivo)
+  create-admin.php        Alta de superadmin / reseteo de contraseña (CLI)
+  migrations/*.sql        Esquemas de referencia
 ```
 
 ## Desarrollo
 ```
 npm install
 cp api/config.example.php api/config.php   # rellenar credenciales
+php api/migrate.php                        # crea/actualiza el esquema
+php api/create-admin.php                   # primer superadmin
 npm run api     # PHP en :8000
 npm run dev     # Vite en :5173 (proxy /api -> :8000)
 ```
 
 ## Producción
-`npm run build` y subir el contenido de `dist/` junto a la carpeta `api/` en el mismo dominio
-(la sesión usa cookie same-origin). Si la API vive en otro origen, definir `ADMIN_ALLOWED_ORIGINS`
+El DocumentRoot es la raíz del proyecto: el `.htaccess` raíz (versionado) sirve `dist/` y bloquea
+el código fuente, `.git`, etc. (requiere `mod_rewrite` y `AllowOverride All`). Despliegue con
+`scripts/deploy-prod.sh` (`check` → `backup` → `deploy` → `verify`): actualiza el código con git,
+ejecuta `php api/migrate.php` y copia `dist/`. La sesión usa cookie same-origin. Si la API vive en otro origen, definir `ADMIN_ALLOWED_ORIGINS`
 en `config.php` y `VITE_API_BASE` al compilar.
 
 ## Usuarios y permisos
-- Primer acceso: `admin.html` muestra "Primera configuración". Se introduce la clave de instalación
-  (`ADMIN_PASSWORD` de `config.php`) y se crea el superadmin. Después esa clave ya no se usa.
+- Primer acceso: crear el superadmin desde la consola con `php api/create-admin.php`
+  (`--reset usuario` para cambiar una contraseña y cerrar sus sesiones). El alta desde la web solo
+  se habilita si `config.php` define `ADMIN_SETUP_KEY` (≥ 20 caracteres, distinta de `ADMIN_PASSWORD`).
 - Roles por defecto: Superadmin (`*`), Editor, Presenciales, Solo lectura. Se pueden crear roles propios
-  desde "Usuarios y permisos".
-- Sesión por cookie HttpOnly + token CSRF, límite de 5 intentos fallidos / 15 min, contraseñas ≥ 10 caracteres.
+  desde "Usuarios y permisos". Nadie puede conceder permisos que no tiene, y solo un superadmin
+  gestiona a otros superadmins (confirmando con su propia contraseña).
+- Sesión por cookie HttpOnly/Secure + token CSRF; cambiar una contraseña cierra las demás sesiones.
+  Límite de intentos: 5 fallos por IP+usuario y 30 por IP en 15 min (si hay proxy delante, definir
+  `TRUSTED_PROXIES` en `config.php`). Contraseñas ≥ 10 caracteres.
+
+## Revisión de graduados
+Un alumno recibido por Zoho o CSV solo aparece en la web cuando Moodle lo confirma (ID + nombre) y
+tiene programas. Si no, queda en la pestaña **Pendientes de revisión** del panel (permiso
+`graduates.review`) con el motivo, para corregirlo, volver a comprobarlo, confirmarlo a mano o
+descartarlo. `php api/sync-moodle.php` vuelve a comprobar todos los pendientes.
 - **Añadir un permiso:** declararlo en `ADMIN_PERMISSIONS` (`api/auth-lib.php`), exigirlo con
   `requirePermission()` en el endpoint y ocultarlo en la UI con `can()`.
 - **Añadir una sección al panel:** crear la página en `src/admin/pages/` y registrarla en `TABS` de `src/admin/App.jsx`.

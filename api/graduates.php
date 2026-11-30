@@ -147,44 +147,9 @@ try {
         ];
     }
 
-    // ── Respaldo: alumnos de zoho_leads sin registro en eneb_graduates ──────
-    // Aún no tienen programa/nota asociados (p. ej. importados por CSV), así
-    // que se agrupan en una única sección sintética al final para que sean visibles.
-    $orphans = $pdo->query('
-        SELECT zl.id, zl.nombre, zl.pais, zl.foto, zl.foto_graduate, zl.frase, zl.campus
-        FROM zoho_leads zl
-        LEFT JOIN eneb_graduates eg ON eg.id_alumno = zl.id
-        WHERE eg.id IS NULL
-        ORDER BY zl.campus, zl.nombre
-    ')->fetchAll();
-
-    // (php api/sync-moodle.php los asocia a su curso real desde Moodle)
-    $pid = 'sin-curso';
-    if ($orphans) {
-        $programs[] = [
-            'id'        => $pid,
-            'name'      => 'Graduados pendientes de asignar curso',
-            'shortName' => 'Pendientes',
-            'year'      => 2026,
-            'campus'    => '',
-        ];
-    }
-    foreach ($orphans as $row) {
-        $rawPais = $row['pais'] !== null ? strtoupper(trim((string) $row['pais'])) : '';
-        $graduates[] = [
-            'id'        => $pid . '-' . $row['id'],
-            'name'      => $row['nombre'],
-            'country'   => $rawPais !== '' ? $rawPais : null,
-            'programId' => $pid,
-            'honor'     => deriveHonorKey(0.0, 0),
-            'grade'     => '0.00',
-            'badges'    => deriveBadges(0),
-            'year'      => 2026,
-            'message'   => $row['frase'] !== null ? $row['frase'] : '',
-            'photo'     => ($row['foto'] !== null && $row['foto'] !== '') ? $row['foto'] : null,
-            'photo_graduate' => ($row['foto_graduate'] !== null && $row['foto_graduate'] !== '') ? $row['foto_graduate'] : null,
-        ];
-    }
+    // Solo se publican alumnos con graduación confirmada (fila en eneb_graduates).
+    // Los que no se pudieron confirmar con Moodle se gestionan en el panel,
+    // pestaña "Pendientes de revisión" (api/revision.php).
 
     error_log('[graduates] OK — programas: ' . count($programs) . ', graduados: ' . count($graduates));
 } catch (PDOException $e) {

@@ -9,7 +9,7 @@
  * de la extensión. Ej.: ENEB_EXPERIENCE_Rev._Simon_Robert_Wake_20931.jpg → 20931
  *
  * URL de uso:
- *   POST https://dev-graduados.eneb.es/api/webhook-foto.php?token=TU_TOKEN_SECRETO
+ *   POST https://graduados.eneb.es/api/webhook-foto.php  (cabecera X-Webhook-Token, o ?token= por compatibilidad)
  *
  * Body (JSON o form-encoded):
  *   photo_resource_id  — Resource ID de Zoho WorkDrive
@@ -63,9 +63,15 @@ if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
 // 4. Verificar token secreto
 // ---------------------------------------------------------------------------
 
-$receivedToken = isset($_GET['token']) ? trim($_GET['token']) : '';
+// Preferible en cabecera (X-Webhook-Token); se mantiene ?token= por compatibilidad con Zoho
+$receivedToken = trim((string) ($_SERVER['HTTP_X_WEBHOOK_TOKEN'] ?? ($_GET['token'] ?? '')));
 
-if (!hash_equals(WEBHOOK_SECRET_TOKEN, $receivedToken)) {
+if (!defined('WEBHOOK_SECRET_TOKEN') || strlen((string) WEBHOOK_SECRET_TOKEN) < 16) {
+    http_response_code(500);
+    error_log('[webhook-foto] WEBHOOK_SECRET_TOKEN no definido o demasiado corto');
+    exit(json_encode(['error' => 'Server misconfiguration']));
+}
+if (!hash_equals((string) WEBHOOK_SECRET_TOKEN, $receivedToken)) {
     http_response_code(401);
     error_log('[webhook-foto] Token inválido desde ' . ($_SERVER['REMOTE_ADDR'] ?? 'unknown'));
     exit(json_encode(['error' => 'Unauthorized']));
@@ -225,7 +231,7 @@ curl_close($ch);
 if ($curlError !== '') {
     http_response_code(502);
     error_log('[webhook-foto] cURL error al descargar foto: ' . $curlError);
-    exit(json_encode(['error' => 'Error al descargar la foto de Zoho WorkDrive', 'detail' => $curlError]));
+    exit(json_encode(['error' => 'Error al descargar la foto de Zoho WorkDrive']));
 }
 
 if ($httpCode !== 200) {
@@ -273,8 +279,7 @@ if (!$aiResult['success']) {
     http_response_code(502);
     error_log('[webhook-foto] Error en procesamiento Google AI: ' . ($aiResult['error'] ?? 'unknown'));
     exit(json_encode([
-        'error'  => 'Error al procesar la imagen con Google AI',
-        'detail' => $aiResult['error'] ?? '',
+        'error'  => 'Error al procesar la imagen con Google AI'
     ]));
 }
 
@@ -304,7 +309,7 @@ $s3Result = uploadToS3(
 if (!$s3Result['success']) {
     http_response_code(502);
     error_log('[webhook-foto] Error al subir a S3: ' . ($s3Result['error'] ?? 'unknown'));
-    exit(json_encode(['error' => 'Error al subir la imagen a S3', 'detail' => $s3Result['error'] ?? '']));
+    exit(json_encode(['error' => 'Error al subir la imagen a S3']));
 }
 
 $fotoUrl = $s3Result['url'];
