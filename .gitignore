@@ -1,4 +1,5 @@
 .claude/
+.htaccess
 
 # Configuración del webhook (contiene credenciales)
 api/config.php
