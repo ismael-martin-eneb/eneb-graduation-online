@@ -1,4 +1,4 @@
-.claude/
+.claude/settings.local.json
 .htaccess
 
 # Configuración del webhook (contiene credenciales)
@@ -19,3 +19,6 @@ salida.txt
 
 node_modules/
 dist/
+
+# Paquete generado por la skill /build-deploy
+deploy/

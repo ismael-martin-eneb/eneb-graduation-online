@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "mysql": {
+      "command": "npx",
+      "args": ["-y", "@benborla29/mcp-server-mysql"],
+      "env": {
+        "MYSQL_HOST": "${MYSQL_RO_HOST:-127.0.0.1}",
+        "MYSQL_PORT": "${MYSQL_RO_PORT:-3306}",
+        "MYSQL_USER": "${MYSQL_RO_USER}",
+        "MYSQL_PASS": "${MYSQL_RO_PASS}",
+        "MYSQL_DB": "${MYSQL_RO_DB}",
+        "ALLOW_INSERT_OPERATION": "false",
+        "ALLOW_UPDATE_OPERATION": "false",
+        "ALLOW_DELETE_OPERATION": "false"
+      }
+    }
+  }
+}
